@@ -35,9 +35,9 @@ router.delete("/bookings/:id", auth, checkPermission("RENTAL_BOOKING_DELETE"), d
 router.put("/package/:id/toggle", auth, checkPermission("RENTAL_PACKAGE_EDIT"), toggleRentalPackageStatus);
 router.delete("/package/:id", auth, checkPermission("RENTAL_PACKAGE_DELETE"), deleteRentalPackage);
 
-// User Routes
+// User & Admin Routes
 router.get("/packages", getActiveRentalPackages);
-router.post("/book", auth, userOnly, bookRental);
+router.post("/book", auth, bookRental);
 router.get("/my-bookings", auth, userOnly, getUserRentalBookings);
 router.get("/bookings/:id", auth, getRentalBookingDetails);
 router.put("/bookings/:id/cancel", auth, userOnly, cancelRentalBooking);

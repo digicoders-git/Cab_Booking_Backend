@@ -36,12 +36,30 @@ exports.createBulkBooking = async (req, res) => {
         let {
             pickup, drop, pickupDateTime, tripType, returnDateTime,
             numberOfDays, totalDistance, carsRequired, offeredPrice, notes,
-            isOutstation, customerName, customerPhone
+            isOutstation, customerName, customerPhone,
+            userId, paymentMode, returnRedirectPath
         } = req.body;
 
         // Validation
         if (!pickup || !drop || !pickupDateTime || !carsRequired || !offeredPrice) {
             return res.status(400).json({ success: false, message: "Missing required fields" });
+        }
+
+        const callerRole = (req.user?.role || '').toLowerCase();
+        const isAdminCaller = ['admin', 'superadmin', 'subadmin'].includes(callerRole);
+        let creatorId = req.user.id;
+        let effectiveRole = req.user.role;
+        let targetUserDoc = null;
+
+        if (isAdminCaller && userId) {
+            targetUserDoc = await User.findById(userId);
+            if (!targetUserDoc) {
+                return res.status(404).json({ success: false, message: "Target user not found" });
+            }
+            creatorId = targetUserDoc._id;
+            effectiveRole = 'user';
+            if (!customerName) customerName = targetUserDoc.name || '';
+            if (!customerPhone) customerPhone = targetUserDoc.phone || '';
         }
 
         // --- Enforcement of Admin One-Way Bulk Booking Setting ---
@@ -60,7 +78,7 @@ exports.createBulkBooking = async (req, res) => {
         // --- NEW: Service Availability Enforcement (GPS VERSION) ---
         const isServiceable = await serviceAreaController.checkServiceAvailability(pickup.latitude, pickup.longitude);
 
-        if (!isServiceable) {
+        if (!isServiceable && !isAdminCaller) {
             return res.status(400).json({
                 success: false,
                 message: "Bulk bookings are not available at this location yet. Please check back later."
@@ -127,7 +145,7 @@ exports.createBulkBooking = async (req, res) => {
             const category = await CarCategory.findById(item.category);
             if (category) {
                 // Prevent booking if category is disabled in this zone
-                if (isServiceable.disabledCategories && isServiceable.disabledCategories.some(id => id.toString() === category._id.toString())) {
+                if (isServiceable && isServiceable.disabledCategories && isServiceable.disabledCategories.some(id => id.toString() === category._id.toString())) {
                     return res.status(400).json({ success: false, message: `The vehicle category ${category.name} is not available in your area.` });
                 }
                 const rate = category.bulkBookingBasePrice || 0;
@@ -162,7 +180,7 @@ exports.createBulkBooking = async (req, res) => {
         let payViaBank = true;
         let maxNegativeWalletLimit = adminSettings?.maxNegativeWalletLimit ?? 3000;
         
-        const userRole = req.user.role;
+        const userRole = effectiveRole;
         const creatorModel = userRole === 'admin' ? 'Admin' :
                              userRole === 'agent' ? 'Agent' :
                              userRole === 'vendor' ? 'Vendor' :
@@ -184,12 +202,19 @@ exports.createBulkBooking = async (req, res) => {
             }
         }
 
+        if (isAdminCaller && paymentMode === 'payment_link') {
+            payViaBank = true;
+            if (advancePct <= 0) advancePct = 25;
+        } else if (isAdminCaller && paymentMode === 'wallet') {
+            payViaBank = false;
+        }
+
         // --- NEW: First Ride Welcome Discount (Automatic for 1st Time Users) ---
         let firstRideDiscount = 0;
         let finalOfferedPrice = Math.round(Number(offeredPrice) || 0);
         if (creatorModel === 'User') {
             const firstRideHelper = require('../utils/firstRideHelper');
-            firstRideDiscount = await firstRideHelper.checkAndCalculateFirstRideDiscount(req.user.id, finalOfferedPrice);
+            firstRideDiscount = await firstRideHelper.checkAndCalculateFirstRideDiscount(creatorId, finalOfferedPrice);
             if (firstRideDiscount > 0) {
                 finalOfferedPrice = Math.max(0, Math.round(finalOfferedPrice - firstRideDiscount));
             }
@@ -204,7 +229,7 @@ exports.createBulkBooking = async (req, res) => {
 
         // Create Booking DB Record (Initially PendingPayment)
         const newBooking = await BulkBooking.create({
-            createdBy: req.user.id,
+            createdBy: creatorId,
             createdByModel: creatorModel,
             pickup, drop, 
             pickupDateTime: parseISTDateTime(pickupDateTime),
@@ -227,18 +252,18 @@ exports.createBulkBooking = async (req, res) => {
         });
 
         if (firstRideDiscount > 0 && creatorModel === 'User') {
-            await require('../models/User').findByIdAndUpdate(req.user.id, { hasUsedFirstRideDiscount: true });
+            await require('../models/User').findByIdAndUpdate(creatorId, { hasUsedFirstRideDiscount: true });
         }
 
         // --- BYPASS LOGIC: Wallet Deduction instead of Bank Gateway ---
         if (!payViaBank || advanceAmount <= 0) {
             // Check Wallet Balance & Limit
             let userRecord;
-            if (creatorModel === 'User') userRecord = await require('../models/User').findById(req.user.id);
-            else if (creatorModel === 'Agent') userRecord = await require('../models/Agent').findById(req.user.id);
-            else if (creatorModel === 'Vendor') userRecord = await require('../models/Vendor').findById(req.user.id);
-            else if (creatorModel === 'Admin') userRecord = await require('../models/Admin').findById(req.user.id);
-            else if (creatorModel === 'Fleet') userRecord = await require('../models/Fleet').findById(req.user.id);
+            if (creatorModel === 'User') userRecord = await require('../models/User').findById(creatorId);
+            else if (creatorModel === 'Agent') userRecord = await require('../models/Agent').findById(creatorId);
+            else if (creatorModel === 'Vendor') userRecord = await require('../models/Vendor').findById(creatorId);
+            else if (creatorModel === 'Admin') userRecord = await require('../models/Admin').findById(creatorId);
+            else if (creatorModel === 'Fleet') userRecord = await require('../models/Fleet').findById(creatorId);
 
             if (userRecord) {
                 const currentBalance = userRecord.walletBalance || 0;
@@ -379,21 +404,26 @@ exports.createBulkBooking = async (req, res) => {
 
         const fallbackUserUrl = process.env.FRONTEND_USER_URL || 'http://localhost:5173';
         const fallbackAgentUrl = process.env.FRONTEND_AGENT_URL || 'http://localhost:5176';
+        const fallbackAdminUrl = process.env.FRONTEND_ADMIN_URL || 'http://localhost:5175';
 
-        const frontendOrigin = req.headers.origin || (req.user.role === 'agent' ? fallbackAgentUrl : fallbackUserUrl);
-        const finalPath = req.user.role === 'agent' ? '/agent/my-bulk-bookings' : '/bulk-booking';
+        const frontendOrigin = req.headers.origin || (req.user.role === 'agent' ? fallbackAgentUrl : (isAdminCaller ? fallbackAdminUrl : fallbackUserUrl));
+        const finalPath = returnRedirectPath || (req.user.role === 'agent' ? '/agent/my-bulk-bookings' : (isAdminCaller ? '/users/manage' : '/bulk-booking'));
         const fullRedirectUrl = `${frontendOrigin}${finalPath}`;
 
         const protocol = req.get('host').includes('localhost') || req.get('host').includes('127.0.0.1') ? req.protocol : 'https';
         const returnUrl = `${protocol}://${req.get('host')}/api/bulk-bookings/payment-return?redirect=${encodeURIComponent(fullRedirectUrl)}`;
 
+        const rawDigits = String(customerPhone || targetUserDoc?.phone || '').replace(/\D/g, '');
+        const cleanPhone10 = rawDigits.length >= 10 ? rawDigits.slice(-10) : '';
+        const razorpayPhone = cleanPhone10 ? `+91${cleanPhone10}` : "9999999999";
+
         // const sessionResponse = await paymentHandler.orderSession({
         const sessionResponse = await razorpayHandler.orderSession({
             order_id: orderIdString,
             amount: advanceAmount.toFixed(2),
-            customer_id: req.user.id.toString(),
-            customer_email: "test@example.com",
-            customer_phone: "9999999999",
+            customer_id: (customerName || targetUserDoc?.name || creatorId.toString()).slice(0, 40),
+            customer_email: targetUserDoc?.email || "test@example.com",
+            customer_phone: razorpayPhone,
             return_url: returnUrl
         });
 
@@ -405,6 +435,9 @@ exports.createBulkBooking = async (req, res) => {
             message: "Bulk request created. Redirecting to payment...",
             bookingId: newBooking._id,
             advanceAmount: advanceAmount,
+            advancePct: advancePct,
+            offeredPrice: finalOfferedPrice,
+            totalPriceWithTax: totalPriceWithTax,
             firstRideDiscount: firstRideDiscount,
             paymentLinks: sessionResponse.payment_links || sessionResponse
         };

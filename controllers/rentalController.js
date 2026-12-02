@@ -365,22 +365,51 @@ exports.rejectRentalBooking = async (req, res) => {
 
 exports.bookRental = async (req, res) => {
     try {
-        const { packageId, pickupLocation, paymentMethod } = req.body;
-        
+        const { packageId, pickupLocation, paymentMethod, userId } = req.body;
+        const callerRole = (req.user?.role || "").toLowerCase();
+        let targetUserId = null;
+
+        if (callerRole === "user") {
+            targetUserId = req.user.id;
+        } else if (["admin", "superadmin", "subadmin"].includes(callerRole)) {
+            const Admin = require("../models/Admin");
+            const User = require("../models/User");
+            const admin = await Admin.findById(req.user.id);
+            if (!admin || (admin.isActive === false && admin.role !== "SuperAdmin")) {
+                return res.status(403).json({ success: false, message: "Access Denied: Admin account inactive or not found" });
+            }
+            if (!userId) {
+                return res.status(400).json({ success: false, message: "User ID is required when admin books a rental ride" });
+            }
+            const targetUser = await User.findById(userId);
+            if (!targetUser) {
+                return res.status(404).json({ success: false, message: "Target user not found" });
+            }
+            targetUserId = targetUser._id;
+        } else {
+            return res.status(403).json({ success: false, message: "Access denied" });
+        }
+
+        if (!packageId || !pickupLocation || !pickupLocation.address || pickupLocation.lat === undefined || pickupLocation.lng === undefined) {
+            return res.status(400).json({ success: false, message: "Package ID and valid pickup location are required" });
+        }
+
         const package = await RentalPackage.findById(packageId);
         if (!package) return res.status(404).json({ success: false, message: "Package not found" });
+        if (package.isActive === false) return res.status(400).json({ success: false, message: "Selected rental package is inactive" });
 
+        const validPaymentMethod = ["Cash", "Online"].includes(paymentMethod) ? paymentMethod : "Cash";
         const appSettings = await AppSetting.findOne() || {};
         const otp = Math.floor(1000 + Math.random() * 9000).toString();
 
         const booking = await RentalBooking.create({
             bookingId: generateBookingId(),
             otp,
-            user: req.user.id,
+            user: targetUserId,
             carCategory: package.carCategory,
             rentalPackage: package._id,
             pickupLocation,
-            paymentMethod,
+            paymentMethod: validPaymentMethod,
             fareDetails: {
                 baseFare: package.basePrice,
                 totalFare: package.basePrice // Initial estimation

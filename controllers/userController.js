@@ -2,6 +2,8 @@ const jwt = require("jsonwebtoken");
 const User = require("../models/User");
 const Booking = require("../models/Booking");
 const FixedBooking = require("../models/FixedBooking");
+const RentalBooking = require("../models/RentalBooking");
+const BulkBooking = require("../models/BulkBooking");
 const CarCategory = require("../models/CarCategory");
 const Driver = require("../models/Driver");
 const FixedRoute = require("../models/FixedRoute");
@@ -427,6 +429,140 @@ exports.saveFirstLocation = async (req, res) => {
 };
 
 // 10. Admin: Get user's account details, customer age, and complete ride history
+const fetchUnifiedUserRides = async (userId) => {
+    const [regularBookings, fixedBookings, rentalBookings, bulkBookings] = await Promise.all([
+        Booking.find({ user: userId })
+            .populate("carCategory", "name image")
+            .populate("assignedDriver", "name phone image carDetails")
+            .sort({ createdAt: -1 })
+            .lean(),
+        FixedBooking.find({ user: userId })
+            .populate("carCategory", "name icon")
+            .populate("assignedDriver", "name phone image")
+            .populate("fixedRoute", "name")
+            .sort({ createdAt: -1 })
+            .lean(),
+        RentalBooking.find({ user: userId })
+            .populate("carCategory", "name image")
+            .populate("driver", "name phone image")
+            .populate("rentalPackage", "name hours baseDistance basePrice")
+            .sort({ createdAt: -1 })
+            .lean(),
+        BulkBooking.find({ createdBy: userId, createdByModel: "User" })
+            .populate("carsRequired.category", "name image")
+            .sort({ createdAt: -1 })
+            .lean()
+    ]);
+
+    const formattedRegular = regularBookings.map(b => ({
+        _id: b._id,
+        bookingId: b._id.toString().slice(-8).toUpperCase(),
+        type: "City Ride",
+        rideType: b.rideType || "Private",
+        carCategory: b.carCategory?.name || "Standard",
+        carImage: b.carCategory?.image || null,
+        pickup: b.pickup?.address || "N/A",
+        drop: b.drop?.address || "N/A",
+        fare: b.fare || 0,
+        status: b.status || "Pending",
+        paymentMethod: b.paymentMethod || "Cash",
+        paymentStatus: b.paymentStatus || "Pending",
+        createdAt: b.createdAt,
+        date: b.createdAt,
+        driver: b.assignedDriver ? {
+            name: b.assignedDriver.name,
+            phone: b.assignedDriver.phone,
+            image: b.assignedDriver.image
+        } : null
+    }));
+
+    const formattedFixed = fixedBookings.map(b => ({
+        _id: b._id,
+        bookingId: b._id.toString().slice(-8).toUpperCase(),
+        type: "Package Ride",
+        rideType: b.tripType || "Fixed Package",
+        carCategory: b.carCategory?.name || "Standard",
+        carImage: b.carCategory?.icon || null,
+        pickup: b.pickupLocation || "N/A",
+        drop: b.dropLocation || "N/A",
+        fare: b.totalWithTax || b.price || 0,
+        status: b.status || "Marketplace",
+        paymentMethod: b.paymentMethod || "Cash",
+        paymentStatus: b.paymentStatus || "Pending",
+        createdAt: b.createdAt,
+        date: b.pickupDate || b.createdAt,
+        pickupTime: b.pickupTime || getISTTimeString(b.pickupDate || b.createdAt),
+        driver: b.assignedDriver ? {
+            name: b.assignedDriver.name,
+            phone: b.assignedDriver.phone,
+            image: b.assignedDriver.image
+        } : null
+    }));
+
+    const formattedRental = rentalBookings.map(b => ({
+        _id: b._id,
+        bookingId: b.bookingId || b._id.toString().slice(-8).toUpperCase(),
+        type: "Rental Ride",
+        rideType: b.rentalPackage?.name || "Hourly Rental",
+        carCategory: b.carCategory?.name || "Standard",
+        carImage: b.carCategory?.image || null,
+        pickup: b.pickupLocation?.address || "N/A",
+        drop: b.rentalPackage ? `${b.rentalPackage.hours} Hrs / ${b.rentalPackage.baseDistance} km Package` : "Hourly Rental",
+        fare: b.fareDetails?.totalFare || b.fareDetails?.baseFare || b.rentalPackage?.basePrice || 0,
+        status: b.status || "Pending",
+        paymentMethod: b.paymentMethod || "Cash",
+        paymentStatus: b.paymentStatus || "Pending",
+        createdAt: b.createdAt,
+        date: b.createdAt,
+        driver: b.driver ? {
+            name: b.driver.name,
+            phone: b.driver.phone,
+            image: b.driver.image
+        } : null
+    }));
+
+    const formattedBulk = bulkBookings.map(b => {
+        const carNames = (b.carsRequired || [])
+            .map(c => `${c.quantity || 1}x ${c.category?.name || "Cab"}`)
+            .join(", ");
+        return {
+            _id: b._id,
+            bookingId: b._id.toString().slice(-8).toUpperCase(),
+            type: "Bulk Ride",
+            rideType: `${b.tripType || "OneWay"} (${b.numberOfDays || 1}D)`,
+            carCategory: carNames || "Bulk Fleet",
+            carImage: b.carsRequired?.[0]?.category?.image || null,
+            pickup: b.pickup?.address || "N/A",
+            drop: b.drop?.address || "N/A",
+            fare: b.totalPriceWithTax || b.offeredPrice || 0,
+            status: b.status || "PendingPayment",
+            paymentMethod: b.advancePayment?.hdfcTransactionId === "WALLET_BYPASS" ? "Wallet" : "Online",
+            paymentStatus: b.advancePayment?.isPaid ? "Completed" : "Pending",
+            createdAt: b.createdAt,
+            date: b.pickupDateTime || b.createdAt,
+            driver: null
+        };
+    });
+
+    const allRides = [...formattedRegular, ...formattedFixed, ...formattedRental, ...formattedBulk].sort(
+        (a, b) => new Date(b.date || b.createdAt) - new Date(a.date || a.createdAt)
+    );
+
+    return {
+        allRides,
+        formattedRegular,
+        formattedFixed,
+        formattedRental,
+        formattedBulk,
+        totalRides: allRides.length,
+        completedRides: allRides.filter(r => r.status === "Completed").length,
+        cancelledRides: allRides.filter(r => r.status === "Cancelled").length,
+        totalSpent: allRides
+            .filter(r => r.status === "Completed" || r.paymentStatus === "Completed")
+            .reduce((sum, r) => sum + (Number(r.fare) || 0), 0)
+    };
+};
+
 exports.getUserRides = async (req, res) => {
     try {
         const { id } = req.params;
@@ -438,78 +574,17 @@ exports.getUserRides = async (req, res) => {
             });
         }
 
-        // Fetch regular bookings
-        const regularBookings = await Booking.find({ user: id })
-            .populate("carCategory", "name image")
-            .populate("assignedDriver", "name phone image carDetails")
-            .sort({ createdAt: -1 })
-            .lean();
-
-        // Fetch fixed package bookings
-        const fixedBookings = await FixedBooking.find({ user: id })
-            .populate("carCategory", "name icon")
-            .populate("assignedDriver", "name phone image")
-            .populate("fixedRoute", "name")
-            .sort({ createdAt: -1 })
-            .lean();
-
-        // Standardize into unified ride history
-        const formattedRegular = regularBookings.map(b => ({
-            _id: b._id,
-            bookingId: b._id.toString().slice(-8).toUpperCase(),
-            type: "City Ride",
-            rideType: b.rideType || "Private",
-            carCategory: b.carCategory?.name || "Standard",
-            carImage: b.carCategory?.image || null,
-            pickup: b.pickup?.address || "N/A",
-            drop: b.drop?.address || "N/A",
-            fare: b.fare || 0,
-            status: b.status || "Pending",
-            paymentMethod: b.paymentMethod || "Cash",
-            paymentStatus: b.paymentStatus || "Pending",
-            createdAt: b.createdAt,
-            date: b.createdAt,
-            driver: b.assignedDriver ? {
-                name: b.assignedDriver.name,
-                phone: b.assignedDriver.phone,
-                image: b.assignedDriver.image
-            } : null
-        }));
-
-        const formattedFixed = fixedBookings.map(b => ({
-            _id: b._id,
-            bookingId: b._id.toString().slice(-8).toUpperCase(),
-            type: "Package Ride",
-            rideType: b.tripType || "Fixed Package",
-            carCategory: b.carCategory?.name || "Standard",
-            carImage: b.carCategory?.icon || null,
-            pickup: b.pickupLocation || "N/A",
-            drop: b.dropLocation || "N/A",
-            fare: b.totalWithTax || b.price || 0,
-            status: b.status || "Marketplace",
-            paymentMethod: b.paymentMethod || "Cash",
-            paymentStatus: b.paymentStatus || "Pending",
-            createdAt: b.createdAt,
-            date: b.pickupDate || b.createdAt,
-            pickupTime: b.pickupTime || getISTTimeString(b.pickupDate || b.createdAt),
-            driver: b.assignedDriver ? {
-                name: b.assignedDriver.name,
-                phone: b.assignedDriver.phone,
-                image: b.assignedDriver.image
-            } : null
-        }));
-
-        const allRides = [...formattedRegular, ...formattedFixed].sort(
-            (a, b) => new Date(b.date || b.createdAt) - new Date(a.date || a.createdAt)
-        );
-
-        // Stats calculation
-        const totalRides = allRides.length;
-        const completedRides = allRides.filter(r => r.status === "Completed").length;
-        const cancelledRides = allRides.filter(r => r.status === "Cancelled").length;
-        const totalSpent = allRides
-            .filter(r => r.status === "Completed" || r.paymentStatus === "Completed")
-            .reduce((sum, r) => sum + (Number(r.fare) || 0), 0);
+        const {
+            allRides,
+            formattedRegular,
+            formattedFixed,
+            formattedRental,
+            formattedBulk,
+            totalRides,
+            completedRides,
+            cancelledRides,
+            totalSpent
+        } = await fetchUnifiedUserRides(id);
 
         // Calculate Customer Age (Tenure)
         const joinDate = user.createdAt ? new Date(user.createdAt) : new Date();
@@ -546,7 +621,9 @@ exports.getUserRides = async (req, res) => {
             },
             rides: allRides,
             regularRides: formattedRegular,
-            fixedRides: formattedFixed
+            fixedRides: formattedFixed,
+            rentalRides: formattedRental,
+            bulkRides: formattedBulk
         });
     } catch (error) {
         console.error("Error fetching user rides:", error);
@@ -564,78 +641,13 @@ exports.exportUserReportPdf = async (req, res) => {
         const user = await User.findById(id).select("-password");
         if (!user) return res.status(404).json({ success: false, message: "User not found" });
 
-        // Fetch regular bookings
-        const regularBookings = await Booking.find({ user: id })
-            .populate("carCategory", "name image")
-            .populate("assignedDriver", "name phone image carDetails")
-            .sort({ createdAt: -1 })
-            .lean();
-
-        // Fetch fixed package bookings
-        const fixedBookings = await FixedBooking.find({ user: id })
-            .populate("carCategory", "name icon")
-            .populate("assignedDriver", "name phone image")
-            .populate("fixedRoute", "name")
-            .sort({ createdAt: -1 })
-            .lean();
-
-        // Standardize into unified ride history
-        const formattedRegular = regularBookings.map(b => ({
-            _id: b._id,
-            bookingId: b._id.toString().slice(-8).toUpperCase(),
-            type: "City Ride",
-            rideType: b.rideType || "Private",
-            carCategory: b.carCategory?.name || "Standard",
-            carImage: b.carCategory?.image || null,
-            pickup: b.pickup?.address || "N/A",
-            drop: b.drop?.address || "N/A",
-            fare: b.fare || 0,
-            status: b.status || "Pending",
-            paymentMethod: b.paymentMethod || "Cash",
-            paymentStatus: b.paymentStatus || "Pending",
-            createdAt: b.createdAt,
-            date: b.createdAt,
-            driver: b.assignedDriver ? {
-                name: b.assignedDriver.name,
-                phone: b.assignedDriver.phone,
-                image: b.assignedDriver.image
-            } : null
-        }));
-
-        const formattedFixed = fixedBookings.map(b => ({
-            _id: b._id,
-            bookingId: b._id.toString().slice(-8).toUpperCase(),
-            type: "Package Ride",
-            rideType: b.tripType || "Fixed Package",
-            carCategory: b.carCategory?.name || "Standard",
-            carImage: b.carCategory?.icon || null,
-            pickup: b.pickupLocation || "N/A",
-            drop: b.dropLocation || "N/A",
-            fare: b.totalWithTax || b.price || 0,
-            status: b.status || "Marketplace",
-            paymentMethod: b.paymentMethod || "Cash",
-            paymentStatus: b.paymentStatus || "Pending",
-            createdAt: b.createdAt,
-            date: b.pickupDate || b.createdAt,
-            pickupTime: b.pickupTime || getISTTimeString(b.pickupDate || b.createdAt),
-            driver: b.assignedDriver ? {
-                name: b.assignedDriver.name,
-                phone: b.assignedDriver.phone,
-                image: b.assignedDriver.image
-            } : null
-        }));
-
-        const allRides = [...formattedRegular, ...formattedFixed].sort(
-            (a, b) => new Date(b.date || b.createdAt) - new Date(a.date || a.createdAt)
-        );
-
-        // Stats calculation
-        const totalRides = allRides.length;
-        const completedRides = allRides.filter(r => r.status === "Completed").length;
-        const cancelledRides = allRides.filter(r => r.status === "Cancelled").length;
-        const totalSpent = allRides
-            .filter(r => r.status === "Completed" || r.paymentStatus === "Completed")
-            .reduce((sum, r) => sum + (Number(r.fare) || 0), 0);
+        const {
+            allRides,
+            totalRides,
+            completedRides,
+            cancelledRides,
+            totalSpent
+        } = await fetchUnifiedUserRides(id);
 
         const joinDate = user.createdAt ? new Date(user.createdAt) : new Date();
 
